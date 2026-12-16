@@ -18,7 +18,7 @@ export async function POST(req: Request) {
     if (m.includes("already") || m.includes("registered") || m.includes("exists")) return fail("An account with this email already exists. Please log in instead.", 409);
     return fail("We couldn’t create your account: " + (error?.message || "unknown error"));
   }
-  const ref = "ZEON-" + full_name.replace(/^(dr|mrs|mr|ms|prof|pharm)\.?\s+/i, "").split(/\s+/)[0].toUpperCase().replace(/[^A-Z]/g, "").slice(0, 8) + "-" + Math.floor(10 + Math.random() * 89);
+  const ref = "ZEON-" + full_name.replace(/^(dr|mrs|mr|ms|prof|pharm)\.?\s+/i, "").split(/\s+/)[0].toUpperCase().replace(/[^A-Z]/g, "").slice(0, 8) + "-" + Math.random().toString(36).slice(2, 6).toUpperCase();
   await admin().from("profiles").upsert({
     id: data.user.id, email, full_name,
     phone: str(b.phone, 40) || null,

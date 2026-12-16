@@ -40,8 +40,10 @@ export async function POST(req: Request) {
         return ok();
       }
       if (p.kind === "balance") {
-        await db.from("orders").update({ payment_status: "paid", stage: Math.max(order.stage, st.indexOf("Balance paid")) }).eq("id", order.id);
-        await log(order.id, st.indexOf("Balance paid"), "Balance received — released for dispatch.");
+        const bp = st.indexOf("Balance paid");
+        const reached = order.stage >= bp - 1; // packaging finished
+        await db.from("orders").update({ payment_status: "paid", ...(reached ? { stage: Math.max(order.stage, bp) } : {}) }).eq("id", order.id);
+        await log(order.id, reached ? bp : order.stage, "Balance received — the order is released for dispatch once packing finishes.");
       } else {
         await db.from("orders").update({ pid, payment_status: p.kind === "full" ? "paid" : "deposit_paid", status: "in_production", stage: Math.max(order.stage, 1) }).eq("id", order.id);
         await log(order.id, 1, p.kind === "full" ? "Paid in full — production unlocked. Free branded accessory per wearer." : "70% deposit received — production unlocked.");
@@ -74,7 +76,7 @@ export async function POST(req: Request) {
       const delayed = !!b.delayed;
       const note = str(b.note, 600) || (delayed ? "" : `${st[stage]} complete.`);
       if (delayed && !note) return fail("Write the reason customers will see.");
-      if (st[stage] === "Dispatched" && order.kind === "team" && order.payment_status !== "paid") return fail("No full payment, no dispatch — the balance hasn’t been confirmed.");
+      if ((st[stage] === "Dispatched" || st[stage] === "Balance paid") && order.kind === "team" && order.payment_status !== "paid") return fail("No full payment, no dispatch — the balance hasn’t been confirmed.");
       const upd: Record<string, unknown> = { stage };
       if (/^\d{4}-\d{2}-\d{2}$/.test(eta)) upd.eta = eta;
       if (st[stage] === "Dispatched") upd.status = "dispatched";

@@ -201,21 +201,28 @@ export function VohLive({ me }: { me: { name: string } | null }) {
     setErr("");
     const c = consent || readConsent();
     if (!c) return;
-    // unlock audio on this tap (iOS)
+    // unlock audio playback and the audio context on this tap (iOS needs a user gesture)
     const a = new Audio(); a.src = SILENT; a.play().catch(() => {}); audio.current = a;
+    let ctx: AudioContext | null = null;
+    try { ctx = new AudioContext(); ctx.resume().catch(() => {}); actx.current = ctx; } catch { /* no Web Audio */ }
+    let st: MediaStream | null = null;
+    if (navigator.mediaDevices?.getUserMedia) {
+      try { st = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
+      catch { setHint("Microphone blocked — you can type your answers instead."); }
+    }
     try {
       const j = await post("/api/voh/session", { consent: c, participant: c.participant, mode: "ai" });
       const s: Sess = { id: j.id, token: j.token, voice: !!j.voice, ai: !!j.ai };
       try { sessionStorage.setItem(`zeon_voh_${s.id}`, s.token); localStorage.setItem(`zeon_voh_${s.id}`, s.token); } catch { /* ignore */ }
       sessRef.current = s; setSess(s);
-      if (s.voice) {
-        try {
-          const st = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-          stream.current = st;
-          const ctx = new AudioContext(); actx.current = ctx;
-          const src = ctx.createMediaStreamSource(st); const an = ctx.createAnalyser(); an.fftSize = 2048; src.connect(an); analyser.current = an;
-        } catch { setTextMode(true); setHint("Microphone blocked — you can type your answers instead."); }
-      } else if (!hasBrowserRecog()) { setTextMode(true); }
+      if (s.voice && st && ctx) {
+        stream.current = st;
+        const src = ctx.createMediaStreamSource(st); const an = ctx.createAnalyser(); an.fftSize = 2048; src.connect(an); analyser.current = an;
+      } else {
+        if (st && !s.voice) st.getTracks().forEach((t) => t.stop()); // the browser's own recogniser opens the mic itself
+        if (s.voice && !st) { setTextMode(true); textRef.current = true; }
+        if (!s.voice && !hasBrowserRecog()) { setTextMode(true); textRef.current = true; }
+      }
       setPhase("live");
       sendTurn("");
     } catch (e) { setErr((e as Error).message); }
