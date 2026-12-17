@@ -5,7 +5,7 @@ import { Floating } from "@/components/Floating";
 export const metadata: Metadata = {
   title: { default: "ZEON — Healthcare apparel for teams", template: "%s — ZEON" },
   description: "Bulk scrub supply for hospitals, clinics, pharma companies and medical schools in Nigeria — fitted, colour-compliant, labelled per person, tracked from fabric to ward.",
-  metadataBase: process.env.NEXT_PUBLIC_SITE_URL ? new URL(process.env.NEXT_PUBLIC_SITE_URL) : undefined,
+  metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL || "https://zeonhealth.vercel.app"),
   icons: { icon: "/brand/zeon-mark.png" },
   openGraph: { title: "ZEON — Outfit your entire team in one order", images: ["/media/zeon-ad-web-poster.jpg"] },
 };
