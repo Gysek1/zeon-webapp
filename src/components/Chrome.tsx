@@ -91,7 +91,7 @@ export async function SiteHeader({ active = "Home" }: { active?: string }) {
 
 const FOOT_COLS: [string, [string, string][]][] = [
   ["SHOP", [["Design your scrubs", "/start"], ["Accessories", "/accessories"], ["Pinterest catalogue", T.PIN_CATALOGUE], ["Sizing charts", "/sizing"], ["Track an order", "/track"]]],
-  ["TEAMS", [["ZEON Teams", "/teams"], ["Start a team order", "/account"], ["Log in", "/signin"], ["User flow map", "/flow"]]],
+  ["TEAMS", [["ZEON Teams", "/teams"], ["Start a team order", "/account"], ["Log in", "/signin"], ["ZEON staff", "/staff/signup"], ["User flow map", "/flow"]]],
   ["COMMUNITY", [["Voice of Healthcare", "/voh"], ["Pinterest inspiration", T.PIN_INSPO], ["WhatsApp", T.WA_LINK]]],
 ];
 

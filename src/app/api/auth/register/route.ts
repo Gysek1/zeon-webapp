@@ -1,4 +1,5 @@
 import { admin, hasSupabase } from "@/lib/supabase/admin";
+import { timingSafeEqual } from "crypto";
 import { ok, fail, body, str, isEmail } from "@/lib/http";
 
 // Creates an email + password account straight away (no confirmation email needed),
@@ -12,6 +13,16 @@ export async function POST(req: Request) {
   if (!full_name) return fail("Please enter your full name.");
   if (!isEmail(email)) return fail("Please enter a valid email address.");
   if (password.length < 8) return fail("Your password needs at least 8 characters.");
+  // Optional ZEON staff code: checked before the account is created.
+  const staffCode = str(b.staff_code, 200);
+  let role: "customer" | "staff" = "customer";
+  if (staffCode) {
+    const secret = process.env.ZEON_STAFF_INVITE_CODE || "";
+    if (secret.length < 8) return fail("Staff sign-up isn’t switched on yet.", 503);
+    const a = Buffer.from(staffCode), c = Buffer.from(secret);
+    if (a.length !== c.length || !timingSafeEqual(a, c)) return fail("That staff code isn’t right.", 403);
+    role = "staff";
+  }
   const { data, error } = await admin().auth.admin.createUser({ email, password, email_confirm: true, user_metadata: { full_name } });
   if (error || !data.user) {
     const m = (error?.message || "").toLowerCase();
@@ -26,6 +37,7 @@ export async function POST(req: Request) {
     org_email: str(b.org_email, 200) || null,
     org_type: str(b.org_type, 20) || null,
     referral_code: ref,
+    role,
   });
   return ok({ userId: data.user.id });
 }

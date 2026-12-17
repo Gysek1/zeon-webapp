@@ -66,7 +66,7 @@ export function SignInForm({ next }: { next?: string }) {
       </form>
       <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: 10, marginTop: 16, font: `400 13px ${D}`, color: INK2 }}>
         <button type="button" onClick={forgot} style={{ background: "transparent", border: 0, padding: 0, color: BLUE, font: `400 13px ${D}` }}>Forgot password?</button>
-        <span>New here? <Link href={`/account${next ? `?next=${encodeURIComponent(next)}` : ""}`} style={{ fontWeight: 600 }}>Create account</Link></span>
+        <span>{who === "staff" ? <>ZEON team? <Link href="/staff/signup" style={{ fontWeight: 600 }}>Create staff account</Link></> : null}{who === "staff" ? " · " : null}New here? <Link href={`/account${next ? `?next=${encodeURIComponent(next)}` : ""}`} style={{ fontWeight: 600 }}>Create account</Link></span>
       </div>
     </Card>
   );

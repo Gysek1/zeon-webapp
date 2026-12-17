@@ -6,7 +6,7 @@ export async function signInWithPassword(email: string, password: string) {
   if (error) throw new Error(error.message.toLowerCase().includes("invalid") ? "That email and password don’t match. Check them and try again." : error.message);
 }
 
-export async function registerAndSignIn(data: { full_name: string; email: string; password: string; phone?: string; org_name?: string; org_email?: string; org_type?: string }) {
+export async function registerAndSignIn(data: { full_name: string; email: string; password: string; phone?: string; org_name?: string; org_email?: string; org_type?: string; staff_code?: string }) {
   const r = await fetch("/api/auth/register", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok || !j.ok) throw new Error(j.error || "We couldn’t create your account.");
