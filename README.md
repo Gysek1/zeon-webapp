@@ -2,10 +2,10 @@
 
 Healthcare apparel ordering for Nigerian hospitals, teams and individuals — admin team orders, individualised
 team orders, individual made-to-order scrubs, bank-transfer payments with receipt upload, production tracking,
-ZEON staff tools, Kemi (Claude) and Voice of Healthcare (Claude + ElevenLabs voice).
+ZEON staff tools, Kemi (OpenAI) and Voice of Healthcare (a live GPT-Live voice call). Claude + ElevenLabs remain as a fallback when no OpenAI key is set.
 
 ## Stack
-Next.js 16 (App Router) · Supabase (Postgres, Auth, Storage) · Anthropic Claude · ElevenLabs · Vercel.
+Next.js 16 (App Router) · Supabase (Postgres, Auth, Storage) · OpenAI (GPT-Live, Responses) · optional Claude + ElevenLabs · Vercel.
 
 ## Set up
 1. Create a Supabase project and run `supabase/migrations/0001_init.sql` in the SQL editor

@@ -1,7 +1,8 @@
 import { admin } from "@/lib/supabase/admin";
 import { ok, fail, body } from "@/lib/http";
 import { sessionOrOwner } from "@/lib/voh";
-import { claude, hasClaude, MAIN_MODEL, VOH_SUMMARY_SYSTEM, textOf } from "@/lib/claude";
+import { VOH_SUMMARY_SYSTEM } from "@/lib/claude";
+import { generate, hasAI } from "@/lib/ai";
 
 export const maxDuration = 60;
 
@@ -17,11 +18,11 @@ export async function POST(req: Request) {
   const userTurns = msgs.filter((m) => m.role === "user").length;
   const duration = Math.round((Date.now() - new Date(s.created_at).getTime()) / 1000);
   let insights: Record<string, unknown> = {}, summary: string | null = null;
-  if (hasClaude() && userTurns >= 2) {
+  if (hasAI() && userTurns >= 2) {
     const transcript = msgs.map((m) => `${m.role === "assistant" ? "ZEON AI" : "Participant"}: ${m.content}`).join("\n").slice(-60000);
     try {
-      const r = await claude().messages.create({ model: MAIN_MODEL, max_tokens: 1200, system: VOH_SUMMARY_SYSTEM, messages: [{ role: "user", content: transcript }] });
-      const raw = textOf(r).replace(/^```(json)?|```$/g, "").trim();
+      const out = await generate({ system: VOH_SUMMARY_SYSTEM, messages: [{ role: "user", content: transcript }], maxTokens: 1200 });
+      const raw = out.replace(/^```(json)?|```$/g, "").trim();
       insights = JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1));
       summary = typeof insights.summary === "string" ? insights.summary : null;
     } catch (e) { console.error("voh summary", e); }

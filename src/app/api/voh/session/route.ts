@@ -2,7 +2,7 @@ import { admin, hasSupabase } from "@/lib/supabase/admin";
 import { currentProfile } from "@/lib/auth";
 import { ok, fail, body, str } from "@/lib/http";
 import { hashToken, newToken, hasEleven } from "@/lib/voh";
-import { hasClaude } from "@/lib/claude";
+import { hasAI, hasOpenAI } from "@/lib/ai";
 
 // Starts a Voice of Healthcare session after consent. Returns a secret token the browser keeps.
 export async function POST(req: Request) {
@@ -24,5 +24,5 @@ export async function POST(req: Request) {
     consent: { c1: !!consent.c1, c2: !!consent.c2, c3: !!consent.c3, c4: !!consent.c4, signature, signed_at: new Date().toISOString() },
   }).select("id").single();
   if (error || !data) return fail("We couldn’t start the session: " + (error?.message || ""), 500);
-  return ok({ id: data.id, token, voice: hasEleven(), ai: hasClaude() });
+  return ok({ id: data.id, token, voice: hasEleven(), ai: hasAI(), live: hasOpenAI() });
 }

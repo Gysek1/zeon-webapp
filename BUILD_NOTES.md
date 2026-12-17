@@ -56,3 +56,13 @@ staff-dashboard → /staff   staff-production → /staff/production   staff-disc
 - Pages done: /account, /me, /orders/new, /orders/[id] (+setup, design, accessories, customise, review, tracker, roster), /api/orders/[id]/roster (CSV),
   /t/[code], /i/[code], /start, /my/[mid] (+design, accessories, customise, sizing, review, tracker), /api/profile
 - Still to do: /sizing, /track, /accessories, /reviews, /flow, /voh, /voh/live, /voh/complete, /staff (+production, discovery, requests, join), not-found, build + test
+
+
+## Deployment (17 Dec 2026)
+- Supabase project `zeon-web` (ref rfdspqbxgtsevqjmyppk, eu-west-2 London); migration 0001 applied.
+- Vercel project `zeon-webapp` (functions in lhr1), linked to GitHub Gysek1/zeon-webapp; pushes to main deploy production at https://zeon-webapp.vercel.app.
+
+## OpenAI switch
+- `src/lib/ai.ts` picks OpenAI when OPENAI_API_KEY is set, else Claude. Kemi uses gpt-6-luna, typed interview + summaries gpt-6.2-sol (Responses API).
+- Voice of Healthcare live call: GPT-Live (`gpt-live-1.1`) over WebRTC. Browser sends its SDP offer to /api/voh/live; the server calls POST /v1/live/sessions with the interview instructions, earlier turns as `input`, and a data-channel allow-list (browser may only close/mute). Transcript deltas are grouped into turns in the browser and saved via /api/voh/log. The interviewer ends on the line in VOH_END_LINE; the browser wraps up 6 s after hearing it.
+- If live can't connect, the page falls back to the step-by-step path (/api/voh/turn + ElevenLabs or browser voice) or typing.

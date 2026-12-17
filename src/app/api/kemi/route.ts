@@ -1,6 +1,8 @@
 import { admin, hasSupabase } from "@/lib/supabase/admin";
 import { currentProfile } from "@/lib/auth";
-import { claude, hasClaude, kemiSystem, FAST_MODEL, textOf } from "@/lib/claude";
+import { kemiSystem } from "@/lib/claude";
+import { generate, hasAI } from "@/lib/ai";
+import { hashToken } from "@/lib/voh";
 import { body, str, ok, fail } from "@/lib/http";
 import { statusLabel, kindLabel, type Order } from "@/lib/orders";
 import { naira } from "@/lib/tokens";
@@ -8,7 +10,7 @@ import { naira } from "@/lib/tokens";
 type Msg = { role: "user" | "assistant"; content: string };
 
 export async function POST(req: Request) {
-  if (!hasClaude()) return ok({ reply: "Kemi is being set up right now. For anything urgent, message ZEON on WhatsApp: https://wa.me/2349027006456" });
+  if (!hasAI()) return ok({ reply: "Kemi is being set up right now. For anything urgent, message ZEON on WhatsApp: https://wa.me/2349027006456" });
   const b = await body<{ messages?: Msg[]; page?: string }>(req);
   const msgs = (Array.isArray(b.messages) ? b.messages : [])
     .filter((m) => (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
@@ -32,8 +34,8 @@ export async function POST(req: Request) {
     context += `\nSigned in as ${me.full_name || "a customer"}${me.role === "staff" ? " (ZEON staff)" : ""}, ${me.points} ZEON Points.\nTheir orders:\n${lines.join("\n") || "- none yet"}`;
   }
   try {
-    const r = await claude().messages.create({ model: FAST_MODEL, max_tokens: 500, system: kemiSystem(context), messages: msgs });
-    return ok({ reply: textOf(r) || "Sorry, I didn’t catch that. Could you rephrase?" });
+    const reply = await generate({ system: kemiSystem(context), messages: msgs, fast: true, maxTokens: 500, user: me ? hashToken(me.id).slice(0, 64) : undefined });
+    return ok({ reply: reply || "Sorry, I didn’t catch that. Could you rephrase?" });
   } catch (e) {
     console.error("kemi", e);
     return ok({ reply: "I’m having trouble answering right now. Please message ZEON on WhatsApp: https://wa.me/2349027006456" });

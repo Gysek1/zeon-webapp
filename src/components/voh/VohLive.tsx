@@ -9,9 +9,16 @@ import { VOH_SECTIONS } from "@/lib/data";
 import * as T from "@/lib/tokens";
 
 const { P, D, M } = T;
-type Sess = { id: string; token: string; voice: boolean; ai: boolean };
-type Line = { role: "assistant" | "user"; content: string };
-type Mode = "thinking" | "speaking" | "listening" | "recording" | "transcribing" | "paused" | "typing";
+type Sess = { id: string; token: string; voice: boolean; ai: boolean; live: boolean };
+type Role = "assistant" | "user";
+type Line = { role: Role; content: string };
+type Seg = { role: Role | null; text: string };
+type Mode = "connecting" | "dropped" | "thinking" | "speaking" | "listening" | "recording" | "transcribing" | "paused" | "typing";
+type LiveEvent = { type: string; delta?: string; reason?: string; error?: { message?: string }; message?: string };
+
+// The interviewer's agreed closing line (see lib/voh-live.ts) and the short listening sounds that shouldn't split an answer.
+const END_RE = /thank you for being a voice of healthcare/i;
+const BACKCHANNEL = /^(m+|mm+[- ]?h?m*|uh[- ]?huh|okay|ok|yes|right|i see|alright)[.!,]?$/i;
 
 const SILENT = "data:audio/mp3;base64,SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjU4Ljc2LjEwMAAAAAAAAAAAAAAA//tQxAADB8AhSmxhIIEVCSiJrDCQBTcu3UrAIwUdkRgQbFAZC1CQEwTJ9mjRvBA4UOLD8nKVOWfh+UlK3z/177OXrfOdKl7pyn3Xf//WreyTRUoAWgBgkOAGbZHBgG1OF6zM82DWbZaUmMBptgQhGjsyYqc9ae9XFz280948NMBWInljyzsNRFLPWdnZGWrddDsjK1unuSrVN9jJsK8KuQtQCtMBjCEtImISdNKJOopIpBFpNSMbIHCSRpRR5iakjTiyzLhchUUBwCgyKiweBv/7UsQbg8isVNoMPMjAAAA0gAAABEVFGmgqK////9bP/6XCykxBTUUzLjEwMKqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
 
@@ -54,13 +61,25 @@ export function VohLive({ me }: { me: { name: string } | null }) {
   const mutedRef = useRef(false);
   const textRef = useRef(false);
   const recog = useRef<{ stop: () => void } | null>(null);
+  // live (GPT-Live) call
+  const [liveOn, setLiveOn] = useState(false);
+  const liveRef = useRef(false);
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const dcRef = useRef<RTCDataChannel | null>(null);
+  const levelTimer = useRef<number | null>(null);
+  const lastOut = useRef(0);
+  const endTimer = useRef<number | null>(null);
+  const endingRef = useRef(false);
+  const segCur = useRef<Seg>({ role: null, text: "" });
+  const segHeld = useRef<Seg>({ role: null, text: "" });
+  const logQ = useRef<Promise<unknown>>(Promise.resolve());
 
   useEffect(() => { setConsent(readConsent()); setCanVoice(!!(navigator.mediaDevices?.getUserMedia)); }, []);
   useEffect(() => { modeRef.current = mode; }, [mode]);
   useEffect(() => { mutedRef.current = muted; }, [muted]);
   useEffect(() => { textRef.current = textMode; }, [textMode]);
   useEffect(() => { if (phase !== "live") return; const t = setInterval(() => setSecs((s) => s + 1), 1000); return () => clearInterval(t); }, [phase]);
-  useEffect(() => () => { stopRecording(true); stream.current?.getTracks().forEach((t) => t.stop()); actx.current?.close().catch(() => {}); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => () => { teardownLive(true); stopRecording(true); stream.current?.getTracks().forEach((t) => t.stop()); actx.current?.close().catch(() => {}); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const post = async (url: string, data: unknown) => {
     const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
@@ -80,9 +99,15 @@ export function VohLive({ me }: { me: { name: string } | null }) {
   }
 
   const finish = useCallback(async () => {
+    if (endingRef.current) return;
+    endingRef.current = true;
     const s = sessRef.current;
+    if (endTimer.current) window.clearTimeout(endTimer.current);
+    if (pcRef.current) teardownLive(true); else flushAll();
     stopRecording(true); audio.current?.pause(); window.speechSynthesis?.cancel();
+    stream.current?.getTracks().forEach((t) => t.stop());
     setPhase("ending");
+    await logQ.current;
     if (s) { try { await post("/api/voh/finish", { id: s.id, token: s.token }); } catch { /* summary can be retried on the next page */ } }
     router.push(s ? `/voh/complete?s=${s.id}` : "/voh");
   }, [router]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -196,6 +221,131 @@ export function VohLive({ me }: { me: { name: string } | null }) {
     recog.current = r; r.start(); setMode("listening");
   }
 
+  // ---------- live call (GPT-Live over WebRTC) ----------
+  function queueLog(role: Role, content: string) {
+    const s = sessRef.current; const text = content.replace(/\s+/g, " ").trim();
+    if (!s || !text) return;
+    setLines((l) => [...l, { role, content: text }]);
+    // saved one after another so the transcript keeps its order
+    logQ.current = logQ.current.then(() => post("/api/voh/log", { id: s.id, token: s.token, role, content: text })).catch(() => {});
+  }
+  function flushAll() {
+    const h = segHeld.current, c = segCur.current;
+    if (h.role && h.text.trim()) queueLog(h.role, h.text);
+    if (c.role && c.text.trim()) queueLog(c.role, c.text);
+    segHeld.current = { role: null, text: "" }; segCur.current = { role: null, text: "" };
+  }
+  // Transcript arrives in small pieces; a change of speaker closes a turn.
+  function addDelta(role: Role, delta: string) {
+    if (!delta) return;
+    const cur = segCur.current, held = segHeld.current;
+    if (cur.role && cur.role !== role) {
+      if (cur.role === "assistant" && role === "user" && held.role === "user" && BACKCHANNEL.test(cur.text.trim())) {
+        segCur.current = held; segHeld.current = { role: null, text: "" }; // a quick "mm" doesn't split their answer
+      } else {
+        if (held.role && held.text.trim()) queueLog(held.role, held.text);
+        segHeld.current = cur.text.trim() ? cur : { role: null, text: "" };
+        segCur.current = { role, text: "" };
+      }
+    } else if (!cur.role) segCur.current = { role, text: "" };
+    segCur.current.text += delta;
+    const t = segCur.current.text.trim();
+    if (role === "assistant") {
+      setAiText(t);
+      if (END_RE.test(t) && !endTimer.current) endTimer.current = window.setTimeout(() => finish(), 6000); // let the goodbye finish playing
+    } else setMeText(t);
+  }
+  function stopLevels() { if (levelTimer.current) { window.clearInterval(levelTimer.current); levelTimer.current = null; } }
+  // The orb follows the conversation: the AI's live transcript means it is speaking; the mic level means the participant is.
+  function startLevels() {
+    stopLevels();
+    const inA = analyser.current;
+    const buf = new Float32Array(inA?.fftSize || 2048);
+    levelTimer.current = window.setInterval(() => {
+      if (pausedRef.current || !liveRef.current || modeRef.current === "connecting") return;
+      let heard = false;
+      if (inA && !mutedRef.current) { inA.getFloatTimeDomainData(buf); let sum = 0; for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i]; heard = Math.sqrt(sum / buf.length) > 0.03; }
+      setMode(Date.now() - lastOut.current < 1400 ? "speaking" : heard ? "recording" : "listening");
+    }, 120);
+  }
+  function teardownLive(sendClose: boolean) {
+    stopLevels();
+    const dc = dcRef.current, pc = pcRef.current;
+    liveRef.current = false; setLiveOn(false);
+    dcRef.current = null; pcRef.current = null;
+    if (sendClose && dc?.readyState === "open") { try { dc.send(JSON.stringify({ type: "session.close" })); } catch { /* already closing */ } }
+    window.setTimeout(() => { try { dc?.close(); pc?.close(); } catch { /* ignore */ } }, sendClose ? 800 : 0);
+    if (audio.current) { audio.current.srcObject = null; audio.current.muted = false; }
+    flushAll();
+  }
+  function liveLost() {
+    teardownLive(false);
+    if (endingRef.current) return;
+    setMode("dropped"); setHint("The live connection dropped. Tap Reconnect to carry on where you stopped, or type instead.");
+  }
+  function onLive(ev: LiveEvent) {
+    switch (ev.type) {
+      case "session.started": setMode("listening"); setHint(""); break;
+      case "session.output_transcript.delta": addDelta("assistant", ev.delta || ""); lastOut.current = Date.now(); if (!pausedRef.current) setMode("speaking"); break;
+      case "session.input_transcript.delta": addDelta("user", ev.delta || ""); break;
+      case "session.closed":
+        if (!liveRef.current || endingRef.current) break;
+        if (ev.reason === "connection_lost") liveLost(); else finish();
+        break;
+      case "error": setErr(ev.error?.message ? `Live voice: ${ev.error.message}` : "The live voice hit a problem."); break;
+    }
+  }
+  const iceDone = (pc: RTCPeerConnection) => new Promise<void>((res) => {
+    if (pc.iceGatheringState === "complete") return res();
+    const t = window.setTimeout(res, 3000);
+    pc.addEventListener("icegatheringstatechange", () => { if (pc.iceGatheringState === "complete") { window.clearTimeout(t); res(); } });
+  });
+  async function connectLive(s: Sess, st: MediaStream) {
+    setMode("connecting"); setHint(""); setErr("");
+    const pc = new RTCPeerConnection(); pcRef.current = pc;
+    pc.ontrack = (e) => {
+      const el = audio.current;
+      if (el) { el.srcObject = e.streams[0]; el.muted = pausedRef.current; el.play().catch(() => {}); }
+    };
+    st.getAudioTracks().forEach((t) => { t.enabled = !mutedRef.current && !pausedRef.current; pc.addTrack(t, st); });
+    const dc = pc.createDataChannel("oai-events"); dcRef.current = dc;
+    dc.onmessage = (e) => { try { onLive(JSON.parse(e.data)); } catch { /* ignore */ } };
+    pc.onconnectionstatechange = () => { if (pc.connectionState === "failed" && pcRef.current === pc) liveLost(); };
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await iceDone(pc);
+    const j = await post("/api/voh/live", { id: s.id, token: s.token, sdp: pc.localDescription?.sdp || offer.sdp });
+    await pc.setRemoteDescription({ type: "answer", sdp: j.sdp });
+    liveRef.current = true; setLiveOn(true);
+    startLevels();
+  }
+  async function micStream() {
+    if (!navigator.mediaDevices?.getUserMedia) return null;
+    try { return await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); } catch { return null; }
+  }
+  function meter(st: MediaStream) {
+    const ctx = actx.current; if (!ctx) return;
+    try { const src = ctx.createMediaStreamSource(st); const an = ctx.createAnalyser(); an.fftSize = 2048; src.connect(an); analyser.current = an; } catch { analyser.current = null; }
+  }
+  async function goLive(s: Sess) {
+    let st = stream.current;
+    if (!st || !st.getAudioTracks().some((t) => t.readyState === "live")) { st = await micStream(); if (st) { stream.current = st; meter(st); } }
+    if (!st) { setHint("Microphone blocked — you can type your answers instead."); setTextMode(true); textRef.current = true; setMode("typing"); return; }
+    setTextMode(false); textRef.current = false;
+    try { await connectLive(s, st); }
+    catch (e) {
+      teardownLive(false);
+      setHint(((e as Error).message || "Live voice couldn’t connect.") + " Carrying on step by step instead.");
+      turnMode(s, st);
+      sendTurn("");
+    }
+  }
+  function turnMode(s: Sess, st: MediaStream | null) {
+    if (s.voice && st && actx.current) { stream.current = st; if (!analyser.current) meter(st); return; }
+    if (st && !s.voice) { st.getTracks().forEach((t) => t.stop()); stream.current = null; } // the browser's own recogniser opens the mic itself
+    if ((s.voice && !st) || (!s.voice && !hasBrowserRecog())) { setTextMode(true); textRef.current = true; }
+  }
+
   // ---------- controls ----------
   const start = async () => {
     setErr("");
@@ -203,39 +353,62 @@ export function VohLive({ me }: { me: { name: string } | null }) {
     if (!c) return;
     // unlock audio playback and the audio context on this tap (iOS needs a user gesture)
     const a = new Audio(); a.src = SILENT; a.play().catch(() => {}); audio.current = a;
-    let ctx: AudioContext | null = null;
-    try { ctx = new AudioContext(); ctx.resume().catch(() => {}); actx.current = ctx; } catch { /* no Web Audio */ }
-    let st: MediaStream | null = null;
-    if (navigator.mediaDevices?.getUserMedia) {
-      try { st = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
-      catch { setHint("Microphone blocked — you can type your answers instead."); }
-    }
+    try { const ctx = new AudioContext(); ctx.resume().catch(() => {}); actx.current = ctx; } catch { /* no Web Audio */ }
+    const st = await micStream();
+    if (!st) setHint("Microphone blocked — you can type your answers instead.");
     try {
       const j = await post("/api/voh/session", { consent: c, participant: c.participant, mode: "ai" });
-      const s: Sess = { id: j.id, token: j.token, voice: !!j.voice, ai: !!j.ai };
+      const s: Sess = { id: j.id, token: j.token, voice: !!j.voice, ai: !!j.ai, live: !!j.live };
       try { sessionStorage.setItem(`zeon_voh_${s.id}`, s.token); localStorage.setItem(`zeon_voh_${s.id}`, s.token); } catch { /* ignore */ }
       sessRef.current = s; setSess(s);
-      if (s.voice && st && ctx) {
-        stream.current = st;
-        const src = ctx.createMediaStreamSource(st); const an = ctx.createAnalyser(); an.fftSize = 2048; src.connect(an); analyser.current = an;
-      } else {
-        if (st && !s.voice) st.getTracks().forEach((t) => t.stop()); // the browser's own recogniser opens the mic itself
-        if (s.voice && !st) { setTextMode(true); textRef.current = true; }
-        if (!s.voice && !hasBrowserRecog()) { setTextMode(true); textRef.current = true; }
-      }
       setPhase("live");
+      if (s.live && st) { stream.current = st; meter(st); await goLive(s); return; }
+      turnMode(s, st);
       sendTurn("");
     } catch (e) { setErr((e as Error).message); }
   };
+  const liveMic = (on: boolean) => {
+    stream.current?.getAudioTracks().forEach((t) => { t.enabled = on; });
+    const dc = dcRef.current;
+    if (dc?.readyState === "open") { try { dc.send(JSON.stringify({ type: on ? "session.input_audio.unmute" : "session.input_audio.mute" })); } catch { /* ignore */ } }
+  };
   const togglePause = () => {
+    if (liveRef.current) {
+      const p = !pausedRef.current; pausedRef.current = p;
+      liveMic(!p && !mutedRef.current);
+      if (audio.current) audio.current.muted = p;
+      setMode(p ? "paused" : "listening"); setHint(p ? "Paused — the AI can’t hear you. Tap Resume when you’re ready." : "");
+      return;
+    }
     if (mode === "paused" || pausedRef.current) { pausedRef.current = false; setMode("thinking"); afterSpeech(); return; }
     pausedRef.current = true; stopRecording(true); audio.current?.pause(); window.speechSynthesis?.cancel(); setMode("paused");
   };
-  const toggleMute = () => { const m = !muted; setMuted(m); mutedRef.current = m; if (m) { stopRecording(true); if (modeRef.current === "listening" || modeRef.current === "recording") setMode("typing"); } else if (modeRef.current === "typing" && !textRef.current) listen(); };
-  const toggleText = () => { const t = !textMode; setTextMode(t); textRef.current = t; if (t) { stopRecording(true); if (["listening", "recording"].includes(modeRef.current)) setMode("typing"); } else if (modeRef.current === "typing" && !mutedRef.current) listen(); };
-  const tapOrb = () => { if (mode === "speaking") { audio.current?.pause(); window.speechSynthesis?.cancel(); afterSpeech(); } else if (mode === "recording" && rec.current?.state === "recording") { stopVad(); rec.current.stop(); } };
+  const toggleMute = () => {
+    const m = !muted; setMuted(m); mutedRef.current = m;
+    if (liveRef.current) { liveMic(!m && !pausedRef.current); return; }
+    if (m) { stopRecording(true); if (modeRef.current === "listening" || modeRef.current === "recording") setMode("typing"); } else if (modeRef.current === "typing" && !textRef.current) listen();
+  };
+  const toggleText = () => {
+    const s = sessRef.current;
+    const t = !textMode;
+    if (t && liveRef.current) { // leave the live call and carry on by typing; the transcript so far is kept
+      teardownLive(true); stream.current?.getTracks().forEach((x) => x.stop()); stream.current = null; analyser.current = null;
+      setTextMode(true); textRef.current = true; setMode("typing"); setHint(""); return;
+    }
+    if (!t && s?.live) { if (endTimer.current) return; goLive(s); return; }
+    setTextMode(t); textRef.current = t;
+    if (t) { stopRecording(true); if (["listening", "recording"].includes(modeRef.current)) setMode("typing"); } else if (modeRef.current === "typing" && !mutedRef.current) listen();
+  };
+  const reconnect = () => { const s = sessRef.current; if (s) { setHint(""); goLive(s); } };
+  const tapOrb = () => {
+    if (liveRef.current) { if (pausedRef.current) togglePause(); return; }
+    if (mode === "speaking") { audio.current?.pause(); window.speechSynthesis?.cancel(); afterSpeech(); } else if (mode === "recording" && rec.current?.state === "recording") { stopVad(); rec.current.stop(); }
+  };
 
-  const status = { thinking: "ZEON AI is thinking…", speaking: "ZEON AI is speaking", listening: "Listening — answer in your own words", recording: "Listening…", transcribing: "Got it — one moment", paused: "Paused", typing: "Type your answer" }[mode];
+  const status = { connecting: "Connecting the live call…", dropped: "Connection dropped", thinking: "ZEON AI is thinking…", speaking: "ZEON AI is speaking", listening: liveOn ? "Listening — just talk naturally" : "Listening — answer in your own words", recording: "Listening…", transcribing: "Got it — one moment", paused: "Paused", typing: "Type your answer" }[mode];
+  const liveView = liveOn || mode === "connecting" || mode === "dropped";
+  const progress = liveView ? Math.min(100, Math.round((secs / 1500) * 100)) : Math.round(((section + 1) / 7) * 100);
+  const liveHint = mode === "speaking" ? "You can interrupt anytime — just start talking" : mode === "listening" ? "Take your time. Pause to think — it will wait" : "";
   const mm = String(Math.floor(secs / 60)).padStart(2, "0"), ss = String(secs % 60).padStart(2, "0");
   const active = phase === "live" && ["speaking", "recording", "listening"].includes(mode);
   const ctrl = (label: string, onClick: () => void, icon: string, on = false, red = false) => (
@@ -257,10 +430,10 @@ export function VohLive({ me }: { me: { name: string } | null }) {
           {phase === "live" ? <button type="button" onClick={finish} style={{ font: `600 12.5px ${D}`, color: "#fff", background: "transparent", border: "1px solid rgba(255,255,255,.32)", borderRadius: 999, padding: "8px 16px" }}>End</button> : <Link href="/voh" style={{ font: `600 12.5px ${D}`, color: "#fff", border: "1px solid rgba(255,255,255,.32)", borderRadius: 999, padding: "8px 16px" }}>Back</Link>}
         </div>
       </header>
-      <div style={{ height: 3, background: "rgba(255,255,255,.08)" }}><div style={{ height: 3, width: phase === "live" ? `${Math.round(((section + 1) / 7) * 100)}%` : "0%", background: T.GOLD, transition: "width .6s" }} /></div>
+      <div style={{ height: 3, background: "rgba(255,255,255,.08)" }}><div style={{ height: 3, width: phase === "live" ? `${progress}%` : "0%", background: T.GOLD, transition: "width .6s" }} /></div>
       <div style={{ display: "flex", flexWrap: "wrap", flex: 1 }}>
         <div style={{ flex: "3 1 480px", minWidth: 0, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: "32px clamp(16px,4vw,40px)", textAlign: "center" }}>
-          <div style={{ font: `500 11px ${M}`, letterSpacing: ".12em", color: "rgba(255,255,255,.55)", marginBottom: 22 }}>{phase === "live" ? `SECTION ${section + 1} OF 7 · ${VOH_SECTIONS[section].toUpperCase()}` : "NOT STARTED"}</div>
+          <div style={{ font: `500 11px ${M}`, letterSpacing: ".12em", color: "rgba(255,255,255,.55)", marginBottom: 22 }}>{phase !== "live" ? "NOT STARTED" : liveView ? "LIVE CONVERSATION · ABOUT 25 MINUTES" : `SECTION ${section + 1} OF 7 · ${VOH_SECTIONS[section].toUpperCase()}`}</div>
           {phase !== "live" ? (
             !consent ? (
               <div style={{ width: "100%", maxWidth: 640, textAlign: "left", color: T.NAVY }}>
@@ -289,9 +462,9 @@ export function VohLive({ me }: { me: { name: string } | null }) {
             )
           ) : (
             <div style={{ width: "100%", maxWidth: 620 }}>
-              <button type="button" aria-label={mode === "speaking" ? "Skip to answering" : "Done talking"} onClick={tapOrb} style={{ position: "relative", display: "inline-grid", placeItems: "center", width: 190, height: 190, background: "transparent", border: 0, marginBottom: 22 }}>
+              <button type="button" aria-label={liveOn ? (mode === "paused" ? "Resume" : "Live call in progress") : mode === "speaking" ? "Skip to answering" : "Done talking"} onClick={tapOrb} style={{ position: "relative", display: "inline-grid", placeItems: "center", width: 190, height: 190, background: "transparent", border: 0, marginBottom: 22 }}>
                 {active ? <><span className="zorb-ring" /><span className="zorb-ring" style={{ animationDelay: ".8s" }} /><span className="zorb-ring" style={{ animationDelay: "1.6s" }} /></> : null}
-                <span style={{ width: 150, height: 150, borderRadius: 999, background: mode === "recording" || mode === "listening" ? "radial-gradient(circle at 35% 30%, #CEA561, #8A6B1F 75%)" : "radial-gradient(circle at 35% 30%, #2A5BD7, #101F39 72%)", display: "grid", placeItems: "center", boxShadow: "0 0 70px rgba(0,100,251,.35)", animation: mode === "thinking" || mode === "transcribing" ? "zpulse 1.4s ease-in-out infinite" : undefined }}>
+                <span style={{ width: 150, height: 150, borderRadius: 999, background: mode === "recording" || mode === "listening" ? "radial-gradient(circle at 35% 30%, #CEA561, #8A6B1F 75%)" : "radial-gradient(circle at 35% 30%, #2A5BD7, #101F39 72%)", display: "grid", placeItems: "center", boxShadow: "0 0 70px rgba(0,100,251,.35)", animation: mode === "thinking" || mode === "transcribing" || mode === "connecting" ? "zpulse 1.4s ease-in-out infinite" : undefined }}>
                   <span className="zbars" style={{ display: "flex", alignItems: "center", gap: 5, height: 46 }}>
                     {Array.from({ length: 7 }, (_, i) => <span key={i} style={{ height: 46, animationDuration: `${0.9 + i * 0.13}s`, animationDelay: `${i * 0.11}s`, animationPlayState: active ? "running" : "paused", background: mode === "recording" || mode === "listening" ? NAVYISH : T.GOLD }} />)}
                   </span>
@@ -301,9 +474,9 @@ export function VohLive({ me }: { me: { name: string } | null }) {
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 8, font: `600 16px ${P}`, color: "#fff" }}>
                   <span style={{ width: 8, height: 8, borderRadius: 999, background: mode === "speaking" ? T.GOLD : mode === "recording" ? "#2E9E5B" : "rgba(255,255,255,.5)" }} />{status}
                 </span>
-                {section > 0 && mode === "speaking" ? <Tag>{VOH_SECTIONS[section].toUpperCase()}</Tag> : null}
+                {!liveView && section > 0 && mode === "speaking" ? <Tag>{VOH_SECTIONS[section].toUpperCase()}</Tag> : null}
               </div>
-              <div style={{ font: `400 13px ${D}`, color: "rgba(255,255,255,.6)", minHeight: 20 }}>{hint || (mode === "speaking" ? "Tap the circle to answer straight away" : mode === "recording" ? "Pause for a moment when you’re done — or tap the circle" : "")}</div>
+              <div style={{ font: `400 13px ${D}`, color: "rgba(255,255,255,.6)", minHeight: 20 }}>{hint || (liveOn ? liveHint : mode === "speaking" ? "Tap the circle to answer straight away" : mode === "recording" ? "Pause for a moment when you’re done — or tap the circle" : "")}</div>
               {cc || textMode ? (
                 <div aria-live="polite" style={{ textAlign: "left", background: "rgba(255,255,255,.06)", border: "1px solid rgba(255,255,255,.1)", borderRadius: 14, padding: "14px 16px", margin: "18px auto 0", maxWidth: 560 }}>
                   <div style={{ font: `500 10px ${M}`, letterSpacing: ".1em", color: T.GOLD, marginBottom: 6 }}>CAPTIONS · ZEON AI</div>
@@ -311,8 +484,8 @@ export function VohLive({ me }: { me: { name: string } | null }) {
                   {meText ? <><div style={{ font: `500 10px ${M}`, letterSpacing: ".1em", color: "rgba(255,255,255,.5)", margin: "10px 0 4px" }}>YOU</div><div style={{ font: `400 13.5px/1.55 ${D}`, color: "rgba(255,255,255,.8)" }}>{meText}</div></> : null}
                 </div>
               ) : null}
-              {textMode || mode === "typing" ? (
-                <form onSubmit={(e) => { e.preventDefault(); const t = typed.trim(); if (t && !["thinking", "transcribing"].includes(mode)) { setTyped(""); sendTurn(t); } }} style={{ display: "flex", gap: 8, maxWidth: 560, margin: "14px auto 0" }}>
+              {!liveOn && (textMode || mode === "typing") ? (
+                <form onSubmit={(e) => { e.preventDefault(); const t = typed.trim(); if (t && !liveRef.current && !["thinking", "transcribing", "connecting"].includes(mode)) { setTyped(""); sendTurn(t); } }} style={{ display: "flex", gap: 8, maxWidth: 560, margin: "14px auto 0" }}>
                   <input aria-label="Type your answer" value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="Type your answer…" maxLength={3000}
                     style={{ flex: 1, minWidth: 0, background: "rgba(255,255,255,.08)", border: "1px solid rgba(255,255,255,.18)", borderRadius: 999, padding: "12px 16px", font: `400 14px ${D}`, color: "#fff" }} />
                   <button type="submit" aria-label="Send answer" style={{ width: 46, height: 46, borderRadius: 999, border: 0, background: T.BLUE, display: "grid", placeItems: "center" }}><Icon name="arrow" size={16} color="#fff" /></button>
@@ -320,11 +493,13 @@ export function VohLive({ me }: { me: { name: string } | null }) {
               ) : null}
               <ErrorText>{err}</ErrorText>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 16, justifyContent: "center", marginTop: 26 }}>
-                {sess?.voice ? ctrl(muted ? "Mic off" : "Mic on", toggleMute, muted ? "micoff" : "mic", false, muted) : null}
-                {ctrl(mode === "paused" ? "Resume" : "Pause", togglePause, mode === "paused" ? "play" : "pause")}
+                {mode === "dropped" ? ctrl("Reconnect", reconnect, "play", true) : null}
+                {sess?.voice || liveOn ? ctrl(muted ? "Mic off" : "Mic on", toggleMute, muted ? "micoff" : "mic", false, muted) : null}
+                {mode !== "dropped" && mode !== "connecting" ? ctrl(mode === "paused" ? "Resume" : "Pause", togglePause, mode === "paused" ? "play" : "pause") : null}
                 {ctrl(cc ? "CC on" : "CC off", () => setCc(!cc), "type", cc)}
-                {ctrl("Skip this", () => sendTurn("", true), "skip")}
-                {ctrl(textMode ? "Use voice" : "Type instead", toggleText, textMode ? "mic" : "chat", textMode)}
+                {!liveView ? ctrl("Skip this", () => sendTurn("", true), "skip") : null}
+                {mode === "dropped" ? ctrl("Type instead", () => { setTextMode(true); textRef.current = true; setMode("typing"); setHint(""); }, "chat")
+                  : mode !== "connecting" ? ctrl(textMode ? (sess?.live ? "Live voice" : "Use voice") : "Type instead", toggleText, textMode ? "mic" : "chat", textMode) : null}
                 {ctrl("End", finish, "x", false, true)}
               </div>
             </div>
@@ -340,13 +515,14 @@ export function VohLive({ me }: { me: { name: string } | null }) {
             </>
           ) : (
             <>
-              <div style={{ font: `500 10.5px ${M}`, letterSpacing: ".12em", color: "rgba(255,255,255,.55)", marginBottom: 14 }}>CONVERSATION</div>
-              {VOH_SECTIONS.map((s, i) => (
-                <div key={s} style={{ padding: "9px 12px", borderRadius: 9, background: phase === "live" && i === section ? "rgba(255,255,255,.12)" : "transparent", font: `${phase === "live" && i === section ? 600 : 400} 13.5px ${D}`, color: phase !== "live" ? "rgba(255,255,255,.55)" : i < section ? "rgba(255,255,255,.55)" : i === section ? "#fff" : "rgba(255,255,255,.32)" }}>{s}</div>
-              ))}
+              <div style={{ font: `500 10.5px ${M}`, letterSpacing: ".12em", color: "rgba(255,255,255,.55)", marginBottom: 14 }}>{liveView ? "WHAT WE’LL TALK ABOUT" : "CONVERSATION"}</div>
+              {VOH_SECTIONS.map((s, i) => {
+                const cur = phase === "live" && !liveView && i === section;
+                return <div key={s} style={{ padding: "9px 12px", borderRadius: 9, background: cur ? "rgba(255,255,255,.12)" : "transparent", font: `${cur ? 600 : 400} 13.5px ${D}`, color: phase !== "live" || liveView ? "rgba(255,255,255,.62)" : i < section ? "rgba(255,255,255,.55)" : cur ? "#fff" : "rgba(255,255,255,.32)" }}>{s}</div>;
+              })}
               <div style={{ height: 1, background: "rgba(255,255,255,.1)", margin: "18px 0" }} />
               <div style={{ display: "flex", flexDirection: "column", gap: 14, font: `400 12.5px/1.55 ${D}`, color: "rgba(255,255,255,.7)" }}>
-                <div style={{ display: "flex", gap: 10 }}><Icon name="chat" size={18} color={T.GOLD} /><span>The AI researcher speaks first and leads. Answer in your own words — it follows up on what you say.</span></div>
+                <div style={{ display: "flex", gap: 10 }}><Icon name="chat" size={18} color={T.GOLD} /><span>{liveView ? "This is a live call: the AI researcher speaks first, listens while it talks, and you can interrupt or pause to think anytime." : "The AI researcher speaks first and leads. Answer in your own words — it follows up on what you say."}</span></div>
                 <div style={{ display: "flex", gap: 10 }}><Icon name="shield" size={18} color={T.GOLD} /><span>Say “pause”, “skip” or “stop” at any time, or use the buttons. Captions are off unless you turn them on.</span></div>
               </div>
             </>

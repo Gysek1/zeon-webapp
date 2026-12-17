@@ -1,7 +1,9 @@
 import { admin } from "@/lib/supabase/admin";
 import { ok, fail, body, str } from "@/lib/http";
 import { sessionFor } from "@/lib/voh";
-import { claude, hasClaude, vohSystem, MAIN_MODEL, textOf } from "@/lib/claude";
+import { vohSystem } from "@/lib/claude";
+import { generate, hasAI } from "@/lib/ai";
+import { hashToken } from "@/lib/voh";
 
 export const maxDuration = 60;
 
@@ -11,7 +13,7 @@ export async function POST(req: Request) {
   const s = await sessionFor(b.id, b.token);
   if (!s) return fail("This conversation link has expired. Please start again from the Voice of Healthcare page.", 401);
   if (s.status !== "in_progress") return fail("This conversation has ended.");
-  if (!hasClaude()) return fail("The AI researcher isn’t switched on yet. Please try the questionnaire or a field agent instead.", 503);
+  if (!hasAI()) return fail("The AI researcher isn’t switched on yet. Please try the questionnaire or a field agent instead.", 503);
   const db = admin();
   const said = str(b.text, 3000);
   if (said) await db.from("voh_messages").insert({ session_id: s.id, role: "user", content: said });
@@ -26,8 +28,7 @@ export async function POST(req: Request) {
   }
   if (msgs[msgs.length - 1].role === "assistant") msgs.push({ role: "user", content: str(b.skip, 10) ? "(The participant asked to skip this question. Move on.)" : "(The participant stayed silent. Gently check in or move on.)" });
   try {
-    const r = await claude().messages.create({ model: MAIN_MODEL, max_tokens: 400, system: vohSystem(s.participant), messages: msgs });
-    let text = textOf(r);
+    let text = await generate({ system: vohSystem(s.participant), messages: msgs, maxTokens: 400, user: hashToken(s.user_id || s.id).slice(0, 64) });
     const sec = text.match(/^\s*\[S(\d)\]/);
     const section = sec ? Math.max(1, Math.min(7, parseInt(sec[1], 10))) : null;
     const end = /\[END\]\s*$/.test(text);
