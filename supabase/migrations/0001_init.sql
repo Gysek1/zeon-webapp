@@ -242,7 +242,7 @@ alter table public.research_answers enable row level security;
 alter table public.requests enable row level security;
 
 -- ---------- helpers ----------
-create or replace function public.touch_updated_at() returns trigger language plpgsql as $$
+create or replace function public.touch_updated_at() returns trigger language plpgsql set search_path = '' as $$
 begin new.updated_at = now(); return new; end $$;
 create trigger profiles_touch before update on public.profiles for each row execute function public.touch_updated_at();
 create trigger orders_touch before update on public.orders for each row execute function public.touch_updated_at();
@@ -265,6 +265,11 @@ begin
   return new;
 end $$;
 create trigger points_apply after insert on public.points_ledger for each row execute function public.apply_points();
+
+-- these are trigger-only: nobody calls them directly through the API
+revoke execute on function public.touch_updated_at() from public, anon, authenticated;
+revoke execute on function public.handle_new_user() from public, anon, authenticated;
+revoke execute on function public.apply_points() from public, anon, authenticated;
 
 -- private storage bucket for design files, payment proofs, BOQs and documents
 insert into storage.buckets (id, name, public, file_size_limit)
